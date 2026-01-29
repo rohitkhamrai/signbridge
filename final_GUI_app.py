@@ -9,8 +9,18 @@ import pyttsx3
 import time
 import mediapipe as mp
 
+import os
+
+# Get the directory of the current script
+script_dir = os.path.dirname(os.path.abspath(__file__))
+
 # Load the pretrained model
-model = tf.keras.models.load_model("C:/Users/prash/Downloads/asl_cnn_model_finetuned.keras")
+model_path = os.path.join(script_dir, "asl_cnn_model_finetuned.keras")
+if not os.path.exists(model_path):
+    print(f"Warning: Model file not found at {model_path}. Trying root directory.")
+    model_path = "asl_cnn_model_finetuned.keras"
+
+model = tf.keras.models.load_model(model_path)
 
 # Define label mappings
 class_names = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X",
@@ -25,37 +35,67 @@ sentence = ""
 last_detection_time = 0  # For detection interval
 
 # Custom hand detector class
+# Custom hand detector class
 class handDetector():
     def __init__(self, mode=False, maxHands=1, modComplexity=1, detectionCon=0.9, trackCon=0.9):
-        self.mode = mode
-        self.maxHands = maxHands
-        self.modComplexity = modComplexity
-        self.detectionCon = detectionCon
-        self.trackCon = trackCon
+        # Using new Tasks API because solutions is broken on Python 3.11 Windows
+        self.mp_vision = mp.tasks.vision
+        self.BaseOptions = mp.tasks.BaseOptions
+        self.HandLandmarker = self.mp_vision.HandLandmarker
+        self.HandLandmarkerOptions = self.mp_vision.HandLandmarkerOptions
+        self.VisionRunningMode = self.mp_vision.RunningMode
 
-        self.mpHands = mp.solutions.hands
-        self.hands = self.mpHands.Hands(self.mode, self.maxHands, self.modComplexity, self.detectionCon, self.trackCon)
-        self.mpDraw = mp.solutions.drawing_utils
+        # Determine path to task file (downloaded to current dir)
+        import os
+        model_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hand_landmarker.task")
+        
+        options = self.HandLandmarkerOptions(
+            base_options=self.BaseOptions(model_asset_path=model_path),
+            running_mode=self.VisionRunningMode.IMAGE, # Using IMAGE mode for simplicity in loop
+            num_hands=maxHands,
+            min_hand_detection_confidence=detectionCon,
+            min_hand_presence_confidence=trackCon,
+            min_tracking_confidence=trackCon)
+        
+        self.landmarker = self.HandLandmarker.create_from_options(options)
+        self.mpDraw = mp.solutions.drawing_utils if hasattr(mp, 'solutions') else None # Fallback if missing
+        self.results = None
 
     def findHands(self, img, draw=True):
+        # Convert to RGB (MediaPipe requires RGB)
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        self.results = self.hands.process(img_rgb)
-
-        if self.results.multi_hand_landmarks:
-            for handLms in self.results.multi_hand_landmarks:
-                if draw:
-                    self.mpDraw.draw_landmarks(img, handLms, self.mpHands.HAND_CONNECTIONS)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+        
+        # Detect
+        self.results = self.landmarker.detect(mp_image)
+        
+        # Results have .hand_landmarks which is list of list of NormalizedLandmark
+        if self.results.hand_landmarks:
+             # Draw functionality is complex without mp.solutions.drawing_utils
+             # We will implement custom drawing or skip if module missing
+             if draw and self.mpDraw:
+                 # We need to convert NormalizedLandmark to something mpDraw accepts or draw manually
+                 # But mpDraw likely missing too.
+                 # Let's draw manually using OpenCV for robustness
+                 for hand_landmarks in self.results.hand_landmarks:
+                      for lm in hand_landmarks:
+                           h, w, c = img.shape
+                           cx, cy = int(lm.x * w), int(lm.y * h)
+                           cv2.circle(img, (cx, cy), 5, (255, 0, 255), cv2.FILLED)
 
         return img
 
     def findPosition(self, img, handNo=0, draw=True):
         lmList = []
-        if self.results.multi_hand_landmarks:
-            my_hand = self.results.multi_hand_landmarks[handNo]
-            for id, lm in enumerate(my_hand.landmark):
-                h, w, c = img.shape
-                cx, cy = int(lm.x * w), int(lm.y * h)
-                lmList.append([id, cx, cy])
+        if self.results and self.results.hand_landmarks:
+            if handNo < len(self.results.hand_landmarks):
+                my_hand = self.results.hand_landmarks[handNo]
+                for id, lm in enumerate(my_hand):
+                    h, w, c = img.shape
+                    cx, cy = int(lm.x * w), int(lm.y * h)
+                    lmList.append([id, cx, cy])
+                    if draw:
+                         cv2.circle(img, (cx, cy), 5, (255, 0, 0), cv2.FILLED)
         return lmList
 
 
@@ -76,24 +116,24 @@ def preprocess_hand(image, bbox):
 def predict_gesture(image, bbox):
     hand_img = preprocess_hand(image, bbox)
     if hand_img is None:
-        return None
+        return None, 0.0
     prediction = model.predict(hand_img, verbose=0)
     confidence = np.max(prediction)
     predicted_label_idx = np.argmax(prediction)
-    if confidence > 0.5:  # Set the confidence threshold to 60%
-        return class_names[predicted_label_idx]
-    return None
+    if confidence > 0.4:  # Lowered threshold slightly to debug
+        return class_names[predicted_label_idx], confidence
+    return None, confidence
 
 
 # Function to update the detected letter and sentence
-def update_text(letter):
+def update_text(letter, confidence):
     global detected_letter, sentence
     if letter == "space":
         sentence += " "
     elif letter:
         sentence += letter
     detected_letter = letter
-    detected_letter_label.config(text=f"DETECTED LETTER: {detected_letter}")
+    detected_letter_label.config(text=f"DETECTED LETTER: {detected_letter} ({confidence:.2%})")
     sentence_label.config(text=f"SENTENCE: {sentence}")
 
 
@@ -131,6 +171,8 @@ def video_loop():
     global detected_letter, last_detection_time
     ret, frame = cap.read()
     if not ret:
+        print("Error: Failed to read frame from camera.")
+        root.after(100, video_loop) # Retry slowly instead of exiting
         return
     frame = cv2.flip(frame, 1)
 
@@ -150,9 +192,9 @@ def video_loop():
         cv2.rectangle(frame, (bbox[0], bbox[1]), (bbox[2], bbox[3]), (0, 255, 0), 2)
 
         if time.time() - last_detection_time > 1:
-            letter = predict_gesture(frame, bbox)
+            letter, confidence = predict_gesture(frame, bbox)
             if letter:
-                update_text(letter)
+                update_text(letter, confidence)
                 last_detection_time = time.time()
 
     img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -165,45 +207,95 @@ def video_loop():
 
 # GUI setup
 root = Tk()
-root.title("ASL Gesture Recognition")
-root.geometry("1920x1080")
+root.title("SignBridge - ASL Recognition")
+root.geometry("1400x900")
+root.configure(bg="#2d2d2d")
 
-# Live webcam feed
-video_label = Label(root)
-video_label.grid(row=0, column=0, padx=10, pady=10, columnspan=2)
+# Style configuration
+STYLE_BG = "#2d2d2d"
+STYLE_FG = "#ffffff"
+STYLE_ACCENT = "#4a90e2"
+FONT_MAIN = ("Segoe UI", 14)
+FONT_HEADER = ("Segoe UI", 24, "bold")
+FONT_LARGE = ("Segoe UI", 48, "bold")
 
-# Display an image on the right side
-img = Image.open("C:/Users/prash/Downloads/American-Sign-Language-alphabet.jpg")  # Update with your image path
-img = img.resize((800, 500), Image.LANCZOS)
-img_display = ImageTk.PhotoImage(img)
-image_label = Label(root, image=img_display)
-image_label.grid(row=0, column=2, padx=10, pady=10)
+# Main Layout
+main_container = Frame(root, bg=STYLE_BG)
+main_container.pack(fill=BOTH, expand=True, padx=20, pady=20)
 
-# Detected gesture display
-detected_letter_label = Label(root, text="DETECTED LETTER: ", font=("Arial", 16))
-detected_letter_label.grid(row=1, column=0, columnspan=2, pady=5)
+# Left Panel - Video
+left_panel = Frame(main_container, bg="black", bd=2, relief="sunken")
+left_panel.pack(side=LEFT, fill=BOTH, expand=True, padx=(0, 20))
 
-sentence_label = Label(root, text="SENTENCE: ", font=("Arial", 16), wraplength=400, justify="left")
-sentence_label.grid(row=2, column=0, columnspan=2, pady=5)
+video_label = Label(left_panel, bg="black")
+video_label.pack(fill=BOTH, expand=True)
 
-# Buttons for Reset and Speech
-space_button = Button(root, text="SPACE", command=add_space, font=("Arial", 14), bg="blue", fg="white", width=10)
-space_button.grid(row=4, column=0, pady=20)
+# Right Panel - Controls & Info
+right_panel = Frame(main_container, bg=STYLE_BG, width=400)
+right_panel.pack(side=RIGHT, fill=Y, padx=10)
 
-delete_button = Button(root, text="DELETE", command=delete_last, font=("Arial", 14), bg="orange", fg="white", width=10)
-delete_button.grid(row=4, column=1, pady=20)
+# App Title
+title_label = Label(right_panel, text="SignBridge", font=("Segoe UI", 32, "bold"), bg=STYLE_BG, fg=STYLE_ACCENT)
+title_label.pack(pady=(0, 20), anchor="w")
 
-reset_button = Button(root, text="RESET", command=reset_text, font=("Arial", 14), bg="red", fg="white", width=10)
-reset_button.grid(row=3, column=0, pady=20)
+# Reference Image (Smaller and styled)
+asl_image_path = os.path.join(script_dir, "American-Sign-Language-alphabet.jpg")
+if os.path.exists(asl_image_path):
+    img = Image.open(asl_image_path)
+    img = img.resize((350, 220), Image.LANCZOS) # Smaller fit
+    img_display = ImageTk.PhotoImage(img)
+    image_label = Label(right_panel, image=img_display, bg="#333333", bd=1, relief="solid")
+    image_label.pack(pady=10)
+else:
+    image_label = Label(right_panel, text="Ref Image Missing", bg=STYLE_BG, fg="gray")
+    image_label.pack(pady=10)
 
-speech_button = Button(root, text="SPEECH", command=speech_to_text, font=("Arial", 14), bg="green", fg="white", width=10)
-speech_button.grid(row=3, column=1, pady=20)
+# Detection Output
+output_frame = LabelFrame(right_panel, text="Recognition", font=FONT_MAIN, bg=STYLE_BG, fg="gray", bd=0)
+output_frame.pack(fill=X, pady=20)
+
+detected_letter_label = Label(output_frame, text="--", font=("Segoe UI", 36, "bold"), bg=STYLE_BG, fg=STYLE_ACCENT)
+detected_letter_label.pack(pady=10)
+
+sentence_label = Label(output_frame, text="Sentence: ", font=("Segoe UI", 16), bg=STYLE_BG, fg=STYLE_FG, wraplength=350, justify="left")
+sentence_label.pack(pady=10, fill=X)
+
+# Controls
+control_frame = Frame(right_panel, bg=STYLE_BG)
+control_frame.pack(fill=X, pady=20)
+
+def create_btn(parent, text, cmd, color):
+    # Simple wrapper for consistent buttons
+    btn = Button(parent, text=text, command=cmd, font=("Segoe UI", 12, "bold"), 
+                 bg=color, fg="white", activebackground="white", activeforeground=color, 
+                 bd=0, padx=20, pady=10, cursor="hand2")
+    return btn
+
+# Button Grid
+create_btn(control_frame, "SPACE", add_space, "#007bff").grid(row=0, column=0, padx=5, pady=5, sticky="ew")
+create_btn(control_frame, "DELETE", delete_last, "#fd7e14").grid(row=0, column=1, padx=5, pady=5, sticky="ew")
+create_btn(control_frame, "RESET", reset_text, "#dc3545").grid(row=1, column=0, padx=5, pady=5, sticky="ew")
+create_btn(control_frame, "SPEECH", speech_to_text, "#28a745").grid(row=1, column=1, padx=5, pady=5, sticky="ew")
+
+control_frame.columnconfigure(0, weight=1)
+control_frame.columnconfigure(1, weight=1)
+
+# Status Footer
+status_label = Label(right_panel, text="Ready", font=("Segoe UI", 10), bg=STYLE_BG, fg="gray")
+status_label.pack(side=BOTTOM, anchor="e")
 
 # Initialize webcam and hand detector
+print("Initializing camera...")
 cap = cv2.VideoCapture(0)
+if not cap.isOpened():
+    print("Error: Could not open webcam.")
+else:
+    print("Webcam opened successfully.")
+
 detector = handDetector()
 
 # Start video loop
+print("Starting video loop...")
 video_loop()
 root.mainloop()
 
